@@ -1,11 +1,15 @@
 import os
 import re
 import json
+import warnings
 import datetime
+import urllib.error
 import urllib.request
 import urllib.parse
 import xml.etree.ElementTree as ET
 from weasyprint import HTML
+
+warnings.filterwarnings("ignore")
 
 try:
     from duckduckgo_search import DDGS
@@ -14,7 +18,7 @@ except Exception:
     TEM_DDGS = False
 
 
-def buscar_google_news_rss(consulta, limite=4):
+def buscar_google_news_rss(consulta, limite=3):
     url = (
         "https://news.google.com/rss/search?q="
         + urllib.parse.quote(consulta)
@@ -23,7 +27,7 @@ def buscar_google_news_rss(consulta, limite=4):
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     resultados = []
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=12) as resp:
             raiz = ET.fromstring(resp.read())
             for item in raiz.findall(".//item")[:limite]:
                 titulo = item.findtext("title", "").strip()
@@ -35,11 +39,11 @@ def buscar_google_news_rss(consulta, limite=4):
                     f"- {titulo} ({data_pub}) | Fonte: {site_fonte} | Link: {link}"
                 )
     except Exception as e:
-        print(f"Aviso RSS ({consulta}): {e}")
+        print(f"Aviso RSS ({consulta[:30]}...): {e}")
     return resultados
 
 
-def buscar_web_ddg(consulta, limite=4):
+def buscar_web_ddg(consulta, limite=2):
     if not TEM_DDGS:
         return []
     resultados = []
@@ -48,10 +52,10 @@ def buscar_web_ddg(consulta, limite=4):
             for r in ddgs.text(consulta, region="br-pt", max_results=limite):
                 titulo = r.get("title", "")
                 href = r.get("href", "")
-                resumo = r.get("body", "")[:140]
+                resumo = r.get("body", "")[:120]
                 resultados.append(f"- {titulo}: {resumo} | Link: {href}")
-    except Exception as e:
-        print(f"Aviso DDG ({consulta}): {e}")
+    except Exception:
+        pass
     return resultados
 
 
@@ -84,11 +88,115 @@ def coletar_pesquisa_semanal():
     for secao, lista_q in consultas.items():
         itens = []
         for q in lista_q:
-            itens.extend(buscar_web_ddg(q, limite=3))
             itens.extend(buscar_google_news_rss(q, limite=3))
+            itens.extend(buscar_web_ddg(q, limite=2))
         if itens:
-            blocos.append(f"### {secao}\n" + "\n".join(itens[:8]))
-    return "\n\n".join(blocos)
+            blocos.append(f"### {secao}\n" + "\n".join(itens[:6]))
+
+    texto_pesquisa = "\n\n".join(blocos)
+    return texto_pesquisa[:5500]
+
+
+def extrair_conteudo_resposta(texto_bruto):
+    texto_bruto = texto_bruto.strip()
+    if not texto_bruto:
+        return ""
+
+    if not texto_bruto.startswith("{") and "data:" in texto_bruto:
+        pedacos = []
+        for linha in texto_bruto.splitlines():
+            linha = linha.strip()
+            if not linha.startswith("data:"):
+                continue
+            dado = linha[5:].strip()
+            if not dado or dado == "[DONE]":
+                continue
+            try:
+                evento = json.loads(dado)
+                escolhas = evento.get("choices") or []
+                if escolhas:
+                    delta = escolhas[0].get("delta") or {}
+                    msg = escolhas[0].get("message") or {}
+                    trecho = delta.get("content") or msg.get("content") or ""
+                    if trecho:
+                        pedacos.append(trecho)
+            except json.JSONDecodeError:
+                continue
+        if pedacos:
+            return "".join(pedacos).strip()
+
+    try:
+        dados = json.loads(texto_bruto)
+        escolhas = dados.get("choices") or []
+        if escolhas:
+            msg = escolhas[0].get("message") or {}
+            return (msg.get("content") or "").strip()
+    except json.JSONDecodeError:
+        return ""
+    return ""
+
+
+def chamar_github_models(prompt, token):
+    tentativas = [
+        ("https://models.github.ai/inference/chat/completions", "openai/gpt-4o-mini", True),
+        ("https://models.github.ai/inference/chat/completions", "openai/gpt-4o-mini", False),
+        ("https://models.inference.ai.azure.com/chat/completions", "gpt-4o-mini", True),
+        ("https://models.github.ai/inference/chat/completions", "openai/gpt-4o", True),
+    ]
+
+    erros = []
+    for url, modelo, usar_stream in tentativas:
+        print(f"A consultar {modelo} (stream={usar_stream})...")
+        payload = {
+            "model": modelo,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.3,
+            "max_tokens": 2800,
+            "stream": usar_stream,
+        }
+        corpo = json.dumps(payload).encode("utf-8")
+        headers = {
+            "Accept": "text/event-stream, application/json" if usar_stream else "application/json",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "Content-Type": "application/json",
+            "User-Agent": "CacadorMarcasTFC/1.0",
+        }
+
+        req = urllib.request.Request(url, data=corpo, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                status = getattr(resp, "status", 200)
+                blocos = []
+                while True:
+                    pedaco = resp.read(4096)
+                    if not pedaco:
+                        break
+                    blocos.append(pedaco)
+                texto_bruto = b"".join(blocos).decode("utf-8", errors="replace")
+
+            conteudo = extrair_conteudo_resposta(texto_bruto)
+            if conteudo:
+                print(f"Resposta recebida com sucesso ({len(conteudo)} caracteres).")
+                return conteudo
+
+            aviso = f"{modelo} devolveu resposta vazia (HTTP {status}, {len(texto_bruto)} bytes)."
+            print("Aviso:", aviso)
+            erros.append(aviso)
+
+        except urllib.error.HTTPError as e:
+            detalhe = e.read().decode("utf-8", errors="replace")[:300]
+            aviso_http = f"HTTP {e.code} em {modelo}: {detalhe}"
+            print("Aviso:", aviso_http)
+            erros.append(aviso_http)
+        except Exception as e:
+            aviso_exc = f"Falha em {modelo}: {type(e).__name__}: {e}"
+            print("Aviso:", aviso_exc)
+            erros.append(aviso_exc)
+
+    raise RuntimeError(
+        "Não foi possível obter resposta do GitHub Models. Detalhes: " + " | ".join(erros)
+    )
 
 
 def main():
@@ -117,47 +225,25 @@ CRITÉRIOS (atender pelo menos 3): posicionamento premium/clean label; quase exc
 NÃO SUGERIR ESTAS MARCAS (já trabalhamos ou já sugerimos):
 A Confiteria, A Tal da Castanha, Água na Caixa, Alkimia, Alva, Ama, Bellevue, Better PB, Brasil Frutt, Bratatouille, California, Care, Casa Lasevicius, Casa Roncador, Chef di Serio, De Iva, Despertah, Dobro, Doces Vivinha, Dux, Equaliv, Essential Nutrition, Floa, Gorilla, Grandma's, Grano Square, Green People, Groovi, Guppy, Haoma, Hortalícia, Iamaní, Jui, Jungle, Kokua, Lagar H, Le Gastronomia, Legacy, Leitíssimo, Liquidz, Luzz Cacau, Manduí, Marshalls, Matury, Maurten, Minalba, Minamihara, Mitto, Miya, Mushin, Naked Nuts, Natural Brasil, Nude, Ouro Fino, Pincbar, Plant Power, Pomander, Popai, Pura Vida, Push Matcha, Refazenda, Repeat, Rocca, Sabiá, Saboaria, San Pellegrino, Santo Óleo, Sede, Selva e Paz, Shotly, Solo Snacks, Soul Brasil Cuisine, Soulcoco, Suada, Sublyme, Super Coffee, Koala, Caffeine Army, Talchá, Tea+, Terral, Troppo, True Source, Vício Zero, Villa Piva, Vitoria Dworecka, Wewi, Wondr, Yaí, Z2, Zaytas{exclusao_extra}.
 
-FONTES COLETADAS NA WEB HOJE (use APENAS links reais presentes abaixo; nunca invente links, preços ou contatos — quando não constar, escreva "a verificar"):
+FONTES COLETADAS NA WEB HOJE (use apenas links reais presentes abaixo; quando não tiver certeza de preço, registro na ANVISA ou canal, escreva "a verificar"):
 {contexto_pesquisa}
 
-FORMATO OBRIGATÓRIO (responda SOMENTE HTML limpo, sem crases markdown, máximo 15 palavras por célula):
+FORMATO OBRIGATÓRIO (responda SOMENTE HTML limpo, sem blocos markdown, máximo 15 palavras por célula):
 1. <h1>Caçador de Marcas Premium — semana de {data_hoje}</h1>
 2. <h2>Resumo da semana</h2> (até 4 linhas)
-3. <h2>Alertas de marcas parceiras</h2> (notícias relevantes sobre marcas parceiras com data e link, ou "Sem alertas nesta semana")
+3. <h2>Alertas de marcas parceiras</h2> (notícias relevantes com data e link, ou "Sem alertas nesta semana")
 4. <h2>Marcas por categoria</h2>: subtítulo <h3> por categoria com marca e tabela HTML ordenada pela Nota TFC com as colunas:
    Marca | O que vende | Por que é premium / quase exclusiva | Onde vende e preço | Nota TFC (1 a 5) | Ponto de atenção | Contato | Links (<a href="...">Fonte</a>)
 5. <h2>Radar Internacional</h2>: tabela HTML com até 3 marcas internacionais sem distribuição no Brasil (Marca | País | O que vende | Por que importa para o TFC | Links).
 6. <h2>Aposta da semana</h2>: lista <ol> com as 2 marcas prioritárias (até 3 linhas cada).
 7. <h2>Próximos passos</h2>: até 2 linhas.
-8. Última linha obrigatória: <!-- MARCAS_NOVAS: Marca1, Marca2, Marca3 -->"""
+8. Última linha: <!-- MARCAS_NOVAS: Marca1, Marca2, Marca3 -->"""
 
     token = os.environ.get("GITHUB_TOKEN")
     if not token:
         raise RuntimeError("GITHUB_TOKEN não encontrado no ambiente.")
 
-    corpo = json.dumps({
-        "model": "openai/gpt-4o",
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.3,
-        "max_tokens": 3500,
-    }).encode("utf-8")
-
-    req = urllib.request.Request(
-        "https://models.github.ai/inference/chat/completions",
-        data=corpo,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {token}",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
-
-    with urllib.request.urlopen(req, timeout=90) as resp:
-        dados = json.loads(resp.read().decode("utf-8"))
-
-    conteudo_html = dados["choices"][0]["message"]["content"].strip()
+    conteudo_html = chamar_github_models(prompt, token)
     conteudo_html = re.sub(r"^```(?:html)?\s*", "", conteudo_html, flags=re.I)
     conteudo_html = re.sub(r"\s*```$", "", conteudo_html)
 
@@ -182,7 +268,7 @@ FORMATO OBRIGATÓRIO (responda SOMENTE HTML limpo, sem crases markdown, máximo 
 </style></head><body>{conteudo_html}</body></html>"""
 
     HTML(string=html_final).write_pdf("relatorio_semanal.pdf")
-    print("PDF gerado com sucesso!")
+    print("Ficheiro PDF gerado com sucesso!")
 
 
 if __name__ == "__main__":
