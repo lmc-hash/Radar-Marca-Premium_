@@ -1,0 +1,42 @@
+name: Cacador de Marcas TFC
+
+on:
+  schedule:
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  models: read
+
+jobs:
+  gerar-pdf:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Baixar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar bibliotecas de pesquisa e PDF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0
+          pip install weasyprint duckduckgo-search
+
+      - name: Executar Cacador de Marcas com GitHub Models
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python gerar_relatorio.py
+
+      - name: Salvar PDF atualizado no repositorio
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          touch historico_marcas.txt
+          git add relatorio_semanal.pdf historico_marcas.txt
+          git diff --staged --quiet || git commit -m "Relatorio semanal atualizado"
+          git push
